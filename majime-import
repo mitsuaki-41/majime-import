@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""Convert APKG, CSV or TSV into a standalone Majime database."""
+import argparse
+from html.parser import HTMLParser
+import csv
+import errno
+import os
+import shutil
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import uuid
+from lib.apkg import read_package
+from lib.formula import Formulas, protect_inequalities
+from lib.animation import FILTERS, encode_animation, gif_timing, pillow_tile, rgba4444
+
+
+ROOT = Path(__file__).resolve().parent
+
+
+class Progress:
+    """Keep one live line per stage on terminals and sparse lines in logs."""
+    def __init__(self):
+        self.terminal = sys.stderr.isatty()
+        self.width = 0
+
+    def finish(self):
+        if self.width:
+            print(file=sys.stderr, flush=True)
+            self.width = 0
+
+    def start(self, label, total=None):
+        self.finish()
+        self.label = label
+        self.total = total
+        self.started = time.monotonic()
+        self.next_update = self.started
+        self.update(0)
+
+    def update(self, done):
+        now = time.monotonic()
+        if done and done != self.total and now < self.next_update:
+            return
+        self.next_update = now + (0.2 if self.terminal else 5)
+        line = self.label
+        if self.total:
+            line += f": {done}/{self.total} ({100 * done // self.total}%)"
+            elapsed = now - self.started
+            if done and elapsed >= 1:
+                line += f"  {elapsed:.0f}s elapsed"
+                if done < self.total:
+                    remaining = elapsed * (self.total - done) / done
+                    line += "  <1s left" if remaining < 1 else f"  ~{remaining:.0f}s left"
+        if self.terminal:
+            line = line[:shutil.get_terminal_size().columns - 1]
+            print("\r" + line.ljust(self.width), end="", file=sys.stderr, flush=True)
+            self.width = len(line)
+            if not self.total or done == self.total:
+                self.finish()
+        else:
+            print(line, file=sys.stderr, flush=True)
+
+
+class Face(HTMLParser):
+    def __init__(self, importer):
+        super().__init__()
+        self.importer = importer
+        self.parts = []
+        self.hidden = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self.hidden += 1
+        if self.hidden:
+            return
+        if tag in ("br", "div", "hr", "p", "li", "tr"):
+            self.parts.append("\n")
+        if tag == "anki-mathjax":
+            self.parts.append(r"\[")
+        if tag == "img":
+            attrs = dict(attrs)
+            src = (attrs.get("src") or "").strip()
+            if src.lower().startswith(("https://", "http://", "//")):
+                # A shared deck may link to an image that was never packaged.
+                self.importer.remote_images.add(src)
+                return
+            mid = self.importer.picture(src)
+            if mid is None:
+                self.parts.append("\n")
+                self.handle_data((attrs.get("alt") or "").strip() or "[Missing image]")
+                self.parts.append("\n")
+            else:
+                self.parts.append(f"\n\x1f{mid}\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self.hidden = max(0, self.hidden - 1)
+        elif tag == "anki-mathjax":
+            self.parts.append(r"\]")
+        elif tag in ("br", "div", "p", "li", "tr"):
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(re.sub(r"\s+", " ", data.replace("\x00", "")))
+
+    def render(self, html):
+        self.feed(protect_inequalities(html))
+        self.close()
+        text = re.sub(r"\[anki:play:[qa]:\d+\]", "", "".join(self.parts))
+        text = self.importer.formulas.render(text, self.importer)
+        text = re.sub(" *\n[ \n]*", "\n", text).strip(" \n")
+        text = unicodedata.normalize("NFC", text)
+        if len(text.encode()) > 65535:
+            raise ValueError("face exceeds 65535 UTF-8 bytes")
+        return text
+
+
+def fonts_for(text):
+    flags = 0
+    for char in text:
+        if "\uac00" <= char <= "\ud7af" or "\u1100" <= char <= "\u11ff":
+            flags |= 2
+        if "\u3000" <= char <= "\u9fff" or "\uff00" <= char <= "\uffef":
+            flags |= 1
+        if "\u4e00" <= char <= "\u9fff":
+            flags |= 4
+    return flags
+
+
+def image_tile(path):
+    """Return a centered 448x160 RGBA image with a 512-pixel PSP stride."""
+    svg = path.suffix.lower() == ".svg"
+    if not svg:
+        try:
+            from PIL import Image, ImageOps
+        except ModuleNotFoundError as exc:
+            if exc.name != "PIL":
+                raise
+        else:
+            with Image.open(path) as source:
+                return pillow_tile(ImageOps.exif_transpose(source))
+
+    # SVG needs a vector renderer. FFmpeg can also handle raster images on
+    # systems without Pillow. Disable sequence expansion for literal filenames.
+    if not shutil.which("ffmpeg"):
+        requirement = "FFmpeg with librsvg" if svg else "FFmpeg or Pillow (python3-pil)"
+        raise ValueError(f"{path.name} requires {requirement}")
+    # image2 cannot select a GIF decoder on some FFmpeg builds.
+    with path.open("rb") as source:
+        header = source.read(12)
+    if header.startswith((b"GIF87a", b"GIF89a")):
+        input_options = ["-f", "gif", "-ignore_loop", "1"]
+    else:
+        input_options = ["-f", "image2", "-pattern_type", "none"]
+        # Shared decks sometimes give raster images the wrong suffix.
+        if header[:4] == b"RIFF" and header[8:] == b"WEBP":
+            input_options += ["-c:v", "webp"]
+        elif header.startswith(b"\x89PNG\r\n\x1a\n"):
+            input_options += ["-c:v", "png"]
+        elif header.startswith(b"\xff\xd8\xff"):
+            input_options += ["-c:v", "mjpeg"]
+    result = subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
+        *input_options, "-i", str(path),
+        "-frames:v", "1", "-vf", FILTERS, "-threads", "1",
+        "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"], capture_output=True)
+    if result.returncode or len(result.stdout) != 512 * 160 * 4:
+        reason = result.stderr.decode(errors="replace").strip().splitlines()
+        hint = " (SVG needs FFmpeg with librsvg)" if svg else ""
+        raise ValueError(f"cannot decode {path.name}{hint}: "
+                         f"{reason[0] if reason else 'invalid image size'}")
+    return result.stdout
+
+
+class Importer:
+    def __init__(self, media, db, *, apkg=False):
+        self.db = db
+        self.media = media.resolve()
+        self.ids = {}
+        self.formulas = Formulas()
+        self.decks = {}
+        self.remote_images = set()
+        self.apkg = apkg
+        self.missing_images = {}
+
+    def path(self, name, *, image=False):
+        from urllib.parse import unquote
+        for candidate in (name, unquote(name)):
+            if image and self.apkg:
+                # APKG media entries are flat even when the HTML still
+                # contains an export-relative path like ./images/foo.png.
+                parts = candidate.replace("\\", "/").split("/")
+                if (not parts[0] or ".." in parts or ":" in parts[0]
+                        or "\x00" in candidate or parts[-1] in ("", ".")):
+                    continue
+                candidate = parts[-1]
+            path = (self.media / candidate).resolve()
+            if path.parent == self.media and path.is_file():
+                return path
+        if image and self.apkg:
+            self.missing_images.setdefault(name, self.card_id)
+            return None
+        raise ValueError(f"missing or invalid media {name!r}")
+
+    def add_media(self, key, kind, data):
+        mid = self.db.execute("INSERT INTO media(kind,data) VALUES(?,?)",
+                              (kind, data)).lastrowid
+        if key is not None:
+            self.ids[key] = mid
+        return mid
+
+    def picture(self, name):
+        path = self.path(name, image=True)
+        if path is None:
+            return None
+        if path in self.ids:
+            return self.ids[path]
+        timing = gif_timing(path)
+        if not timing:
+            return self.add_media(path, "rgba4444", rgba4444(image_tile(path)))
+        first, stream = encode_animation(path, *timing)
+        # Preserve the still image for earlier players and low-memory fallback.
+        mid = self.add_media(path, "rgba4444", first)
+        self.db.execute("CREATE TABLE IF NOT EXISTS animations("
+                        "id INTEGER PRIMARY KEY REFERENCES media(id), data BLOB NOT NULL)")
+        self.db.execute("INSERT INTO animations VALUES(?,?)", (mid, stream))
+        return mid
+
+    def audio(self, names):
+        if not names:
+            return None
+        names = tuple(names)
+        if names in self.ids:
+            return self.ids[names]
+        data = bytearray()
+        for name in names:
+            data.extend(subprocess.check_output([
+                "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
+                "-i", str(self.path(name)), "-filter_threads", "1", "-vn", "-ac", "1", "-ar", "44100",
+                "-f", "s16le", "pipe:1"]))
+        if not data:
+            raise ValueError("empty audio")
+        return self.add_media(names, "pcm", data)
+
+    def deck(self, name):
+        if name not in self.decks:
+            parent = self.deck(name.rsplit("::", 1)[0]) if "::" in name else None
+            did = self.db.execute("INSERT INTO decks(name,fonts) VALUES(?,?)",
+                                  (name, fonts_for(name))).lastrowid
+            self.db.execute("INSERT INTO tree VALUES(?,?)", (did, did))
+            if parent:
+                self.db.execute("INSERT INTO tree SELECT parent,? FROM tree WHERE child=?",
+                                (did, parent))
+            self.decks[name] = did
+        return self.decks[name]
+
+    def face(self, html):
+        sounds = re.compile(r"\[sound:([^\]]+)\]")
+        audio = self.audio(sounds.findall(html))
+        return Face(self).render(sounds.sub("", html)), audio
+
+    def convert(self, cards, progress, card_ids=None):
+        count = 0
+        for cid, name, front, back in cards:
+            try:
+                self.card_id = cid
+                deck = self.deck(name)
+                question, qa = self.face(front)
+                answer, aa = self.face(back)
+                if (not question and not qa) or (not answer and not aa):
+                    raise ValueError("empty face")
+                inserted = self.db.execute(
+                    "INSERT INTO cards(front,back,question_audio,answer_audio) VALUES(?,?,?,?)",
+                    (question, answer, qa, aa))
+                self.db.execute("INSERT INTO card_state(id,deck) VALUES(?,?)",
+                                (inserted.lastrowid, deck))
+                if card_ids is not None:
+                    card_ids[cid] = inserted.lastrowid
+                self.db.execute("UPDATE decks SET fonts=fonts|? WHERE id=?",
+                                (fonts_for(question + answer), deck))
+                count += 1
+                progress.update(count)
+            except Exception as exc:
+                raise ValueError(f"card {cid}: {exc}") from exc
+        if not count:
+            raise ValueError("no cards")
+        if self.missing_images:
+            print(f"majime-import: missing APKG images: {len(self.missing_images)} "
+                  "(used alt text or [Missing image])", file=sys.stderr)
+            for name, cid in self.missing_images.items():
+                print(f"majime-import: card {cid}: missing image {name!r}", file=sys.stderr)
+        if self.remote_images:
+            print(f"majime-import: skipped external images (offline): {len(self.remote_images)}",
+                  file=sys.stderr)
+        return count
+
+
+def plain_rows(stream, delimiter):
+    reader = csv.reader(stream, delimiter=delimiter)
+    for row in reader:
+        if not row or (reader.line_num == 1 and [v.lower() for v in row[:2]] == ["front", "back"]):
+            continue
+        yield reader.line_num, row
+
+
+def read_rows(package, progress):
+    delimiter = "," if package.suffix.lower() == ".csv" else "\t"
+    with package.open(encoding="utf-8-sig", newline="") as f:
+        progress.start("Counting cards")
+        total = sum(1 for _ in plain_rows(f, delimiter))
+        f.seek(0)
+        progress.start("Converting cards", total)
+        for line, row in plain_rows(f, delimiter):
+            if len(row) not in (2, 3):
+                raise ValueError(f"line {line}: expected front, back[, deck]")
+            deck = row[2].strip() if len(row) == 3 else ""
+            front, back = ("<br>".join(v.splitlines()) for v in row[:2])
+            yield line, deck or package.stem, front, back
+
+
+def publish(path, target, progress):
+    # Both paths are on the same filesystem. Link the checked DB without
+    # duplicating its contents or replacing a file created during conversion.
+    size = path.stat().st_size
+    progress.start("Writing database (bytes)", size)
+    try:
+        os.link(path, target)
+    except OSError as exc:
+        if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
+            raise
+        # FAT cannot create hard links. Reserve the name exclusively first.
+        with target.open("xb"):
+            pass
+        try:
+            path.replace(target)
+        except OSError:
+            target.unlink()
+            raise
+    progress.update(size)
+
+
+def storage_hint(exc, directory):
+    # Importer.convert wraps individual errors with the original card ID.
+    cause = exc.__cause__ or exc
+    if isinstance(cause, sqlite3.Error):
+        if (getattr(cause, "sqlite_errorname", "") != "SQLITE_FULL" and
+                str(cause) != "database or disk is full"):
+            return ""
+    elif not isinstance(cause, OSError) or cause.errno not in (
+            errno.ENOSPC, errno.EDQUOT, errno.EFBIG):
+        return ""
+    try:
+        free = f" ({shutil.disk_usage(directory).free / 2**30:.2f} GiB free after cleanup)"
+    except OSError:
+        free = ""
+    return (f"\nWork and output directory: {directory}{free}."
+            " Check available space, quota and file size limits.")
+
+
+def convert(package, target, progress, with_history=False):
+    suffix = package.suffix.lower()
+    if suffix not in (".apkg", ".csv", ".tsv") or target.suffix.lower() != ".db":
+        raise ValueError("expected input.apkg, input.csv or input.tsv and output.db")
+    if with_history and suffix != ".apkg":
+        raise ValueError("--with-history requires an .apkg input")
+    if target.exists():
+        raise FileExistsError(f"will not overwrite {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".majime-") as tmp:
+        if suffix == ".apkg":
+            cards = read_package(package, tmp, progress)
+            media = Path(tmp) / "media"
+        else:
+            cards = read_rows(package, progress)
+            media = package.parent
+        path = Path(tmp) / "new.db"
+        db = sqlite3.connect(path)
+        try:
+            db.executescript((ROOT / "lib/schema.sql").read_text())
+            db.execute("INSERT INTO package VALUES(?)", (uuid.uuid4().hex,))
+            card_ids = {} if with_history else None
+            importer = Importer(media, db, apkg=suffix == ".apkg")
+            try:
+                count = importer.convert(cards, progress, card_ids)
+            finally:
+                importer.formulas.close()
+            if with_history:
+                from lib.history import import_history
+                reviews = import_history(Path(tmp) / "collection.sqlite", db, card_ids, progress)
+            progress.start("Committing database")
+            db.commit()
+            progress.start("Checking database integrity")
+            if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise ValueError("integrity check failed")
+        finally:
+            db.close()
+            cards.close()
+        publish(path, target, progress)
+        summary = f"{count} cards, {reviews} reviews" if with_history else f"{count} new cards"
+        print(f"{summary} -> {target}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     epilog="Example: python3 majime-import input/words.csv")
+    version = (ROOT / "VERSION").read_text().strip()
+    parser.add_argument("--version", action="version", version=f"%(prog)s v{version}")
+    parser.add_argument("package", type=Path, help="input .apkg, .csv or .tsv file")
+    parser.add_argument("target", type=Path, nargs="?",
+                        help="output .db path (default: output/<input name>.db beside majime-import)")
+    parser.add_argument("--with-history", action="store_true",
+                        help="import APKG reviews and scheduling instead of starting fresh")
+    if len(sys.argv) == 1:
+        parser.print_help()
+        parser.exit()
+    args = parser.parse_args()
+    target = args.target or ROOT / "output" / (args.package.stem + ".db")
+    progress = Progress()
+    try:
+        try:
+            target = target.resolve()
+            # Keep SQLite sorts and helper scratch files on the output volume too.
+            os.environ["SQLITE_TMPDIR"] = os.environ["TMPDIR"] = str(target.parent)
+            convert(args.package.resolve(), target, progress, args.with_history)
+        finally:
+            progress.finish()
+    except (ValueError, OverflowError, OSError, sqlite3.Error, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"{parser.prog}: {exc}{storage_hint(exc, target.parent)}\n")

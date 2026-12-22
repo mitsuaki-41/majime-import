@@ -1,0 +1,34 @@
+# Linux x86_64 build of resvg-js v2.6.2. Adapted from the MPL-2.0 upstream
+# manifest for Majime. Only the native crate and its dependencies are built.
+[package]
+name = "resvg-js"
+version = "2.6.2"
+edition = "2021"
+license = "MPL-2.0"
+repository = "https://github.com/thx/resvg-js"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+env_logger = "0.11"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+svgtypes = "0.14"
+thiserror = "1"
+png = "=0.17.5"
+pathfinder_geometry = "0.5.1"
+pathfinder_content = { version = "0.5.0", default-features = false }
+pathfinder_simd = { version = "0.5.2", features = ["pf-no-simd"] }
+mimalloc = { version = "0.1", features = ["local_dynamic_tls"] }
+napi = { version = "2.16", features = ["serde-json", "async"] }
+napi-derive = "2.16"
+resvg = { path = "../resvg/crates/resvg", default-features = false, features = ["raster-images", "text", "system-fonts"] }
+
+[build-dependencies]
+napi-build = "2"
+
+[profile.release]
+lto = true
+codegen-units = 1

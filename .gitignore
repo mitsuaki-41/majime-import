@@ -1,0 +1,12 @@
+/build/
+/input/*
+!/input/words.csv
+!/input/Science2026.tsv
+!/input/Science2026.md
+/output/
+/lib/node_modules/
+/scripts/resvg/target/
+*.apkg
+*.db*
+.venv/
+__pycache__/
