@@ -162,7 +162,7 @@ def package(base, modern, history=False, *, first_face=None, image_name="test.pn
     return target
 
 
-MATH_READY = shutil.which("node") and (ROOT / "lib/node_modules/mathjax-full").is_dir()
+MATH_READY = shutil.which("node") and (ROOT / "lib/node_modules/@mathjax/mathjax-stix2-font").is_dir()
 
 
 class ImportTest(unittest.TestCase):
@@ -408,6 +408,78 @@ class ImportTest(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT count(*) FROM reviews WHERE card=6").fetchone(),
                                  (2,))
 
+    def test_missing_apkg_audio_keeps_card_and_history(self):
+        for modern in (False, True):
+            with self.subTest(modern=modern), tempfile.TemporaryDirectory() as tmp:
+                source = package(Path(tmp), modern, history=True,
+                                 first_face="[sound:de_Bar.mp3][sound:de_Bar.mp3]")
+                target = source.with_suffix(".db")
+                result = subprocess.run([sys.executable, ROOT / "majime-import", "--with-history",
+                                         source, target], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("8 cards, 7 reviews", result.stdout)
+                self.assertIn("missing APKG audio files: 1", result.stderr)
+                self.assertEqual(result.stderr.count("card 1700000000001: missing audio 'de_Bar.mp3'"), 1)
+                with closing(sqlite3.connect(target)) as db:
+                    self.assertEqual(db.execute(
+                        "SELECT front,question_audio,back FROM cards WHERE id=6").fetchone(),
+                        ("[Missing audio]", None, "こんにちは"))
+                    self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone(), (0,))
+                    self.assertEqual(db.execute("SELECT count(*) FROM reviews WHERE card=6").fetchone(),
+                                     (2,))
+
+    def test_partial_apkg_audio_keeps_available_clips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            face = ("Bar [sound:hello.wav][sound:de_Bar.mp3]"
+                    "[sound:..%2Fhello.wav][sound:./audio/hello.wav]")
+            with self.convert(package(Path(tmp), True, first_face=face), 8) as db:
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (3,))
+                self.assertEqual(db.execute(
+                    "SELECT front,kind,data FROM cards JOIN media ON question_audio=media.id "
+                    "WHERE cards.id=1").fetchone(), ("Bar", "audio_list", struct.pack("<II", 1, 1)))
+                self.assertEqual(db.execute("SELECT length(data) FROM media WHERE kind='pcm'").fetchall(),
+                                 [(11000,)])
+
+    def test_mp3_reuse_and_order_without_ffmpeg(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            frame = bytes.fromhex("fff364c4") + bytes(140)
+            a = frame * 20
+            b = b"ID3\x04\x00\x00\x00\x00\x00\x01\x00" + frame * 30
+            for name, data in (("a.mp3", a), ("also-a.mp3", a), ("b.mp3", b)):
+                (root / name).write_bytes(data)
+            source = root / "audio.tsv"
+            source.write_text(
+                "[sound:a.mp3]\t[sound:b.mp3]\n"
+                "[sound:also-a.mp3]\t[sound:a.mp3][sound:b.mp3]\n"
+                "[sound:also-a.mp3][sound:b.mp3]\t[sound:b.mp3][sound:a.mp3][sound:b.mp3]\n")
+            target = source.with_suffix(".db")
+            subprocess.run([sys.executable, ROOT / "majime-import", source, target],
+                           env={**os.environ, "PATH": "/nonexistent"}, capture_output=True, check=True)
+            with closing(sqlite3.connect(target)) as db:
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (3,))
+                self.assertEqual(db.execute("SELECT kind,data FROM media ORDER BY id").fetchall(), [
+                    ("mp3", a), ("mp3", b), ("audio_list", struct.pack("<II", 1, 2)),
+                    ("audio_list", struct.pack("<III", 2, 1, 2))])
+                self.assertEqual(db.execute(
+                    "SELECT question_audio,answer_audio FROM cards ORDER BY id").fetchall(),
+                    [(1, 2), (1, 3), (3, 4)])
+
+    def test_apkg_missing_or_empty_archive_member(self):
+        for modern in (False, True):
+            with self.subTest(modern=modern), tempfile.TemporaryDirectory() as tmp:
+                source = package(Path(tmp), modern, first_face="Bar [sound:hello.wav]")
+                partial = Path(tmp) / "partial.apkg"
+                with zipfile.ZipFile(source) as original, zipfile.ZipFile(partial, "w") as archive:
+                    for name in original.namelist():
+                        if name != "0":
+                            archive.writestr(name, original.read(name))
+                    if modern:
+                        archive.writestr("0", b"")
+                with self.convert(partial, 8) as db:
+                    self.assertEqual(db.execute(
+                        "SELECT front,question_audio FROM cards WHERE id=1").fetchone(), ("Bar", None))
+
     def test_gif_animation_without_pillow(self):
         # Two solid 2x2 frames, red followed by green.
         gif = bytes.fromhex("47494638396102000200800000ff000000ff00"
@@ -473,16 +545,17 @@ class ImportTest(unittest.TestCase):
             with self.convert(source, 1) as db:
                 self.check_animation(db, (70, 250), 0)
 
-    def test_missing_local_image_is_still_an_error(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            source = Path(tmp) / "missing.tsv"
-            source.write_text('test\t<img src="absent.png">\n')
-            target = source.with_suffix(".db")
-            result = subprocess.run([sys.executable, ROOT / "majime-import", source, target],
-                                    capture_output=True, text=True)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("missing or invalid media", result.stderr)
-            self.assertFalse(target.exists())
+    def test_missing_local_media_is_still_an_error(self):
+        for media in ('<img src="absent.png">', '[sound:absent.mp3]'):
+            with self.subTest(media=media), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / "missing.tsv"
+                source.write_text(f"test\t{media}\n")
+                target = source.with_suffix(".db")
+                result = subprocess.run([sys.executable, ROOT / "majime-import", source, target],
+                                        capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("missing or invalid media", result.stderr)
+                self.assertFalse(target.exists())
 
     def test_images_without_pillow(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -609,6 +682,39 @@ class ImportTest(unittest.TestCase):
                             used.add(mid)
                 self.assertEqual(used, set(masks))
                 self.assertEqual(len(used), 21)
+
+    def test_text_cards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "Study.TXT"
+            source.write_bytes((
+                '  "Hello"  |  こんにちは  \r\n \t\r\n'
+                'x<y & <b> | [sound:example.wav] | A::B\r\n'
+                r'\|x\||absolute value|A::B' '\r\n'
+                'worker‟s pay | Cafe\u0301'
+            ).encode("utf-8-sig"))
+            with self.convert(source, 4) as db:
+                rows = db.execute("SELECT front,back,name FROM cards c JOIN card_state s USING(id) "
+                                  "JOIN decks d ON s.deck=d.id ORDER BY c.id").fetchall()
+                self.assertEqual(rows, [
+                    ('"Hello"', 'こんにちは', 'Study'),
+                    ('x<y & <b>', '[sound:example.wav]', 'A::B'),
+                    ('|x|', 'absolute value', 'A::B'),
+                    ('worker‟s pay', 'Café', 'Study'),
+                ])
+                self.assertEqual(db.execute("SELECT count(*) FROM media").fetchone()[0], 0)
+
+    def test_text_line_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "bad.txt"
+            target = source.with_suffix(".db")
+            for bad in ("one field", "a|b|c|d", " |b", "a|  ", "a|\x1f1", "x\x00y|z"):
+                with self.subTest(bad=bad):
+                    source.write_text("a|b\n\n" + bad + "\n", encoding="utf-8")
+                    result = subprocess.run([sys.executable, ROOT / "majime-import", source, target],
+                                            capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("line 3:", result.stderr)
+                    self.assertFalse(target.exists())
 
     def test_plain_cards(self):
         with tempfile.TemporaryDirectory() as tmp:

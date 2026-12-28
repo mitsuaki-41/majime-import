@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Convert APKG, CSV or TSV into a standalone Majime database."""
+"""Convert APKG, TXT, CSV or TSV into a standalone Majime database."""
 import argparse
 from html.parser import HTMLParser
 import csv
 import errno
+import hashlib
 import os
 import shutil
 from pathlib import Path
 import re
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -115,10 +117,14 @@ class Face(HTMLParser):
         text = re.sub(r"\[anki:play:[qa]:\d+\]", "", "".join(self.parts))
         text = self.importer.formulas.render(text, self.importer)
         text = re.sub(" *\n[ \n]*", "\n", text).strip(" \n")
-        text = unicodedata.normalize("NFC", text)
-        if len(text.encode()) > 65535:
-            raise ValueError("face exceeds 65535 UTF-8 bytes")
-        return text
+        return normalize_face(text)
+
+
+def normalize_face(text):
+    text = unicodedata.normalize("NFC", text)
+    if len(text.encode()) > 65535:
+        raise ValueError("face exceeds 65535 UTF-8 bytes")
+    return text
 
 
 def fonts_for(text):
@@ -178,6 +184,22 @@ def image_tile(path):
     return result.stdout
 
 
+def mp3_header(stream):
+    """Check for a Layer III frame after optional ID3v2 metadata."""
+    tag = stream.read(10)
+    while tag[:3] == b"ID3":
+        if len(tag) != 10 or max(tag[6:10]) >= 128:
+            return False
+        size = (tag[6] << 21) | (tag[7] << 14) | (tag[8] << 7) | tag[9]
+        stream.seek(size + (10 if tag[3] == 4 and tag[5] & 16 else 0), os.SEEK_CUR)
+        tag = stream.read(10)
+    if len(tag) < 4:
+        return False
+    a, b, c = tag[:3]
+    return (a == 255 and b & 0xe6 == 0xe2 and b & 0x18 != 8
+            and c >> 4 != 15 and c & 12 != 12)
+
+
 class Importer:
     def __init__(self, media, db, *, apkg=False):
         self.db = db
@@ -188,11 +210,14 @@ class Importer:
         self.remote_images = set()
         self.apkg = apkg
         self.missing_images = {}
+        self.missing_audio = {}
+        self.audio_paths = {}
+        self.extended_audio = False
 
     def path(self, name, *, image=False):
         from urllib.parse import unquote
         for candidate in (name, unquote(name)):
-            if image and self.apkg:
+            if self.apkg:
                 # APKG media entries are flat even when the HTML still
                 # contains an export-relative path like ./images/foo.png.
                 parts = candidate.replace("\\", "/").split("/")
@@ -201,16 +226,19 @@ class Importer:
                     continue
                 candidate = parts[-1]
             path = (self.media / candidate).resolve()
-            if path.parent == self.media and path.is_file():
+            if path.parent == self.media and path.is_file() and (not self.apkg or path.stat().st_size):
                 return path
-        if image and self.apkg:
-            self.missing_images.setdefault(name, self.card_id)
+        if self.apkg:
+            missing = self.missing_images if image else self.missing_audio
+            missing.setdefault(name, self.card_id)
             return None
         raise ValueError(f"missing or invalid media {name!r}")
 
     def add_media(self, key, kind, data):
         mid = self.db.execute("INSERT INTO media(kind,data) VALUES(?,?)",
                               (kind, data)).lastrowid
+        if kind in ("mp3", "audio_list"):
+            self.extended_audio = True
         if key is not None:
             self.ids[key] = mid
         return mid
@@ -232,21 +260,39 @@ class Importer:
         self.db.execute("INSERT INTO animations VALUES(?,?)", (mid, stream))
         return mid
 
-    def audio(self, names):
-        if not names:
-            return None
-        names = tuple(names)
-        if names in self.ids:
-            return self.ids[names]
-        data = bytearray()
-        for name in names:
-            data.extend(subprocess.check_output([
+    def audio_clip(self, path):
+        if path in self.audio_paths:
+            return self.audio_paths[path]
+        # Use the file itself, including ID3 tags, for MP3. Other formats
+        # retain the PCM conversion used by older versions of Majime.
+        with path.open("rb") as source:
+            kind = "mp3" if mp3_header(source) else "pcm"
+            if kind == "mp3":
+                source.seek(0)
+                data = source.read()
+        if kind == "pcm":
+            data = subprocess.check_output([
                 "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
-                "-i", str(self.path(name)), "-filter_threads", "1", "-vn", "-ac", "1", "-ar", "44100",
-                "-f", "s16le", "pipe:1"]))
+                "-i", str(path), "-filter_threads", "1", "-vn", "-ac", "1", "-ar", "44100",
+                "-f", "s16le", "pipe:1"])
         if not data:
             raise ValueError("empty audio")
-        return self.add_media(names, "pcm", data)
+        key = (kind, hashlib.sha256(data).digest())
+        if key not in self.ids:
+            self.add_media(key, kind, data)
+        self.audio_paths[path] = self.ids[key]
+        return self.ids[key]
+
+    def audio(self, names):
+        # A list references individual clips in order, including intentional repeats.
+        clips = tuple(self.audio_clip(p) for p in map(self.path, names) if p is not None)
+        if not clips:
+            return None
+        if len(clips) == 1:
+            return clips[0]
+        if clips not in self.ids:
+            self.add_media(clips, "audio_list", struct.pack(f"<{len(clips)}I", *clips))
+        return self.ids[clips]
 
     def deck(self, name):
         if name not in self.decks:
@@ -262,17 +308,25 @@ class Importer:
 
     def face(self, html):
         sounds = re.compile(r"\[sound:([^\]]+)\]")
-        audio = self.audio(sounds.findall(html))
-        return Face(self).render(sounds.sub("", html)), audio
+        names = sounds.findall(html)
+        audio = self.audio(names) if names else None
+        text = Face(self).render(sounds.sub("", html))
+        if not text and names and audio is None:
+            text = "[Missing audio]"
+        return text, audio
 
-    def convert(self, cards, progress, card_ids=None):
+    def convert(self, cards, progress, card_ids=None, *, plain_text=False):
         count = 0
         for cid, name, front, back in cards:
             try:
                 self.card_id = cid
                 deck = self.deck(name)
-                question, qa = self.face(front)
-                answer, aa = self.face(back)
+                if plain_text:
+                    question, answer = normalize_face(front), normalize_face(back)
+                    qa = aa = None
+                else:
+                    question, qa = self.face(front)
+                    answer, aa = self.face(back)
                 if (not question and not qa) or (not answer and not aa):
                     raise ValueError("empty face")
                 inserted = self.db.execute(
@@ -290,6 +344,11 @@ class Importer:
                 raise ValueError(f"card {cid}: {exc}") from exc
         if not count:
             raise ValueError("no cards")
+        if self.missing_audio:
+            print(f"majime-import: missing APKG audio files: {len(self.missing_audio)} "
+                  "(skipped missing clips)", file=sys.stderr)
+            for name, cid in self.missing_audio.items():
+                print(f"majime-import: card {cid}: missing audio {name!r}", file=sys.stderr)
         if self.missing_images:
             print(f"majime-import: missing APKG images: {len(self.missing_images)} "
                   "(used alt text or [Missing image])", file=sys.stderr)
@@ -301,27 +360,43 @@ class Importer:
         return count
 
 
-def plain_rows(stream, delimiter):
-    reader = csv.reader(stream, delimiter=delimiter)
+def text_rows(stream):
+    for line, text in enumerate(stream, 1):
+        if not text.strip():
+            continue
+        if any(c in text for c in "\x00\x1e\x1f"):
+            raise ValueError(f"line {line}: reserved control character")
+        # Only \| has a special meaning. Quotes and other backslashes are literal.
+        fields = [v.strip().replace(r"\|", "|") for v in re.split(r"(?<!\\)\|", text)]
+        if len(fields) not in (2, 3) or not fields[0] or not fields[1]:
+            raise ValueError(f"line {line}: expected front|back or front|back|deck")
+        yield line, fields
+
+
+def plain_rows(stream, suffix):
+    if suffix == ".txt":
+        yield from text_rows(stream)
+        return
+    reader = csv.reader(stream, delimiter="," if suffix == ".csv" else "\t")
     for row in reader:
         if not row or (reader.line_num == 1 and [v.lower() for v in row[:2]] == ["front", "back"]):
             continue
+        if len(row) not in (2, 3):
+            raise ValueError(f"line {reader.line_num}: expected front, back[, deck]")
+        row[:2] = ("<br>".join(v.splitlines()) for v in row[:2])
         yield reader.line_num, row
 
 
 def read_rows(package, progress):
-    delimiter = "," if package.suffix.lower() == ".csv" else "\t"
+    suffix = package.suffix.lower()
     with package.open(encoding="utf-8-sig", newline="") as f:
         progress.start("Counting cards")
-        total = sum(1 for _ in plain_rows(f, delimiter))
+        total = sum(1 for _ in plain_rows(f, suffix))
         f.seek(0)
         progress.start("Converting cards", total)
-        for line, row in plain_rows(f, delimiter):
-            if len(row) not in (2, 3):
-                raise ValueError(f"line {line}: expected front, back[, deck]")
+        for line, row in plain_rows(f, suffix):
             deck = row[2].strip() if len(row) == 3 else ""
-            front, back = ("<br>".join(v.splitlines()) for v in row[:2])
-            yield line, deck or package.stem, front, back
+            yield line, deck or package.stem, row[0], row[1]
 
 
 def publish(path, target, progress):
@@ -365,8 +440,8 @@ def storage_hint(exc, directory):
 
 def convert(package, target, progress, with_history=False):
     suffix = package.suffix.lower()
-    if suffix not in (".apkg", ".csv", ".tsv") or target.suffix.lower() != ".db":
-        raise ValueError("expected input.apkg, input.csv or input.tsv and output.db")
+    if suffix not in (".apkg", ".txt", ".csv", ".tsv") or target.suffix.lower() != ".db":
+        raise ValueError("expected input.apkg, input.txt, input.csv or input.tsv and output.db")
     if with_history and suffix != ".apkg":
         raise ValueError("--with-history requires an .apkg input")
     if target.exists():
@@ -387,9 +462,12 @@ def convert(package, target, progress, with_history=False):
             card_ids = {} if with_history else None
             importer = Importer(media, db, apkg=suffix == ".apkg")
             try:
-                count = importer.convert(cards, progress, card_ids)
+                count = importer.convert(cards, progress, card_ids, plain_text=suffix == ".txt")
             finally:
                 importer.formulas.close()
+            if importer.extended_audio:
+                # Earlier players would play encoded bytes as raw PCM.
+                db.execute("PRAGMA user_version=3")
             if with_history:
                 from lib.history import import_history
                 reviews = import_history(Path(tmp) / "collection.sqlite", db, card_ids, progress)
@@ -411,7 +489,8 @@ if __name__ == "__main__":
                                      epilog="Example: python3 majime-import input/words.csv")
     version = (ROOT / "VERSION").read_text().strip()
     parser.add_argument("--version", action="version", version=f"%(prog)s v{version}")
-    parser.add_argument("package", type=Path, help="input .apkg, .csv or .tsv file")
+    parser.add_argument("package", type=Path,
+                        help="input .apkg, .txt (front|back or front|back|deck), .csv or .tsv file")
     parser.add_argument("target", type=Path, nargs="?",
                         help="output .db path (default: output/<input name>.db beside majime-import)")
     parser.add_argument("--with-history", action="store_true",

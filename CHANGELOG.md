@@ -1,5 +1,23 @@
 # majime-import changelog
 
+## v0.1.7
+
+- Keep MP3 files unchanged and reuse identical audio across cards. Multiple clips on a side play in order without storing another copy of the audio. These decks require Majime v0.1.64 or later.
+- FFmpeg is no longer required for MP3 audio. Other audio formats still convert to PCM.
+
+## v0.1.6
+
+- APKG imports keep cards with missing audio, play the remaining clips in order, and report each missing file with its first card ID. An otherwise empty side shows `[Missing audio]`.
+- Missing or empty media entries in the archive no longer interrupt extraction.
+
+## v0.1.5
+
+- Render formulas and chemistry offline with MathJax 4 and STIX Two Math. Existing databases retain their original formula images.
+
+## v0.1.4
+
+- Import UTF-8 `.txt` files with one card per line. Use `front|back` or `front|back|deck` and escape literal pipes with `\|`.
+
 ## v0.1.3
 
 - The ZIP now extracts into one `majime-import/` folder. Run `python3 majime-import input/words.csv` from that folder.

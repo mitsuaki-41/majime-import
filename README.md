@@ -1,6 +1,6 @@
 # majime-import
 
-Convert Anki decks (`.apkg`), CSV, and TSV files into standalone `.db` files for [Majime](https://github.com/mitsuaki-41/Majime) on PSP. No Anki installation is required.
+Convert Anki decks (`.apkg`), plain text (`.txt`), CSV, and TSV files into standalone `.db` files for [Majime](https://github.com/mitsuaki-41/Majime) on PSP. No Anki installation is required.
 
 ## Try the sample
 
@@ -26,6 +26,22 @@ python3 majime-import --with-history input/English.apkg
 
 Omit `--with-history` to start fresh. Imports cannot merge with study history already recorded on the PSP.
 
+If the APKG lacks an audio file, the importer keeps the card and any remaining clips. An otherwise empty side shows `[Missing audio]`. The conversion log lists each missing file and the first card ID that references it.
+
+## Write a plain text deck
+
+Save `input/vocab.txt` as UTF-8. Write one card per line without a header. Use `front|back` or `front|back|deck`.
+
+```text
+morning|朝
+evening|夕方|English::Time
+\|x\||absolute value of x|Math
+```
+
+Run `python3 majime-import input/vocab.txt` to create `output/vocab.db`. Cards without a deck name go into `vocab`.
+
+Blank lines and spaces around fields are ignored. Write `\|` for a literal pipe. Quotes and markup stay as typed. Use CSV or TSV for multiline cards, media, or rendered formulas.
+
 ## Write a CSV or TSV
 
 Use UTF-8 with a question, an answer, and an optional deck name. Use `::` for subdecks.
@@ -45,8 +61,11 @@ Keep media beside the source file. Use `<img src="moon.png">` for images and `[s
 | Compressed Anki exports | `zstd` |
 | PNG, JPEG, GIF | Pillow or FFmpeg |
 | SVG | FFmpeg with librsvg |
-| Audio | FFmpeg |
+| MP3 | Python 3 |
+| Other audio | FFmpeg |
 
-The Linux x86_64 release bundles Node.js and MathJax for offline formulas such as `\(E=mc^2\)`. The bundled runtime requires glibc 2.28 or later and a compatible libstdc++. See the [science deck](input/Science2026.tsv) for more examples.
+Use Majime v0.1.64 or later for decks with MP3 or multiple clips on one side. The importer keeps original MP3 files, stores identical clips once, and preserves playback order.
+
+The Linux x86_64 release bundles Node.js and MathJax 4 with STIX Two Math for offline formulas such as `\(E=mc^2\)`. The bundled runtime requires glibc 2.28 or later and a compatible libstdc++. See the [science deck](input/Science2026.tsv) for more examples.
 
 [Build from source](https://github.com/mitsuaki-41/majime-import/blob/HEAD/docs/development.md) · [MIT License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

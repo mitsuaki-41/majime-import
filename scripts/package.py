@@ -36,7 +36,9 @@ def math_runtime():
 
     # Include compiled JavaScript and the GNU/Linux x64 binding only.
     modules = {
-        "mathjax-full": ("LICENSE", "js/**/*.js"),
+        "@mathjax/src": ("LICENSE", "cjs/package.json", "cjs/**/*.js", "components/cjs/source.cjs"),
+        "@mathjax/mathjax-stix2-font": ("cjs/package.json", "cjs/common.js", "cjs/svg.js",
+                                       "cjs/svg/**/*.js"),
         "mhchemparser": ("LICENSE.txt", "dist/mhchemParser.js"),
         "@resvg/resvg-js": ("LICENSE", "index.js", "js-binding.js"),
     }
@@ -72,9 +74,18 @@ def package_importer():
         archive.write("build/resvg/resvg-source.tar.xz", root + "lib/runtime/resvg-source.tar.xz", ZIP_STORED)
         archive.write("lib/Unicode-LICENSE", root + "lib/runtime/Unicode-LICENSE")
         for path, name in runtime:
-            archive.write(path, root + name)
+            # SVG imports the default font even with an explicit fontData option.
+            if name == "lib/node_modules/@mathjax/src/cjs/package.json":
+                config = json.loads(path.read_text())
+                if config["imports"]["#default-font/*"] != "@mathjax/mathjax-newcm-font/cjs/*":
+                    raise ValueError("Check the MathJax default font mapping")
+                config["imports"]["#default-font/*"] = "@mathjax/mathjax-stix2-font/cjs/*"
+                config["majime-import"] = "Modified the default font mapping to use STIX2."
+                archive.writestr(root + name, json.dumps(config, indent=2) + "\n")
+            else:
+                archive.write(path, root + name)
         for name in ("__init__.py", "apkg.py", "animation.py", "history.py", "schema.sql",
-                     "formula.py", "mathjax.cjs", "package.json", "package-lock.json"):
+                     "formula.py", "mathjax.cjs", "STIX-OFL.txt", "package.json", "package-lock.json"):
             archive.write(Path("lib") / name, root + "lib/" + name)
         # Only ship the examples, even when users keep their own decks here.
         for name in ("words.csv", "Science2026.tsv", "Science2026.md"):

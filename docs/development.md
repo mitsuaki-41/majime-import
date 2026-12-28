@@ -38,9 +38,15 @@ The published napi crates lack license text. We checked the [napi-rs license](ht
 
 ## Database format
 
-On Linux, majime-import reads CSV, TSV, and APKG files directly. `lib/apkg.py` handles legacy JSON and modern Zstandard and Protocol Buffers packages and expands standard templates. All cards start as new by default. With `--with-history`, `lib/history.py` also imports APKG reviews and current scheduling state. There is no sync back to Anki.
+On Linux, majime-import reads TXT, CSV, TSV, and APKG files directly. `lib/apkg.py` handles legacy JSON and modern Zstandard and Protocol Buffers packages and expands standard templates. All cards start as new by default. With `--with-history`, `lib/history.py` also imports APKG reviews and current scheduling state. There is no sync back to Anki.
 
-The [schema](../lib/schema.sql) sets `PRAGMA user_version` to 2. Database versions are independent of both release numbers. For format changes, check [Majime](https://github.com/mitsuaki-41/Majime)'s reader, migration logic, and test schema. In the PSP repository, run `make test-compat IMPORTER=/path/to/majime-import` to verify saving an answer and reopening an actual converted database.
+The [schema](../lib/schema.sql) starts with `PRAGMA user_version` set to 2. Decks containing `mp3` or `audio_list` rows use version 3 to prevent older players from treating compressed bytes as PCM. Database versions are independent of both release numbers. For format changes, check [Majime](https://github.com/mitsuaki-41/Majime)'s reader, migration logic, and test schema. In the PSP repository, run `make test-compat IMPORTER=/path/to/majime-import` to verify saving an answer and reopening an actual converted database.
+
+## Card audio
+
+The importer checks the MPEG Layer III header after optional ID3v2 tags. A matching file goes into `media` as `mp3`, including its original metadata. Other formats become 44.1 kHz signed 16-bit little-endian mono `pcm`. Each kind uses SHA-256 of the stored bytes to reuse identical clips across filenames.
+
+A single sound refers directly to its media ID. Multiple sounds refer to an `audio_list` containing little-endian 32-bit media IDs in playback order. Lists can mix PCM and MP3 and repeat clips, but cannot contain other lists. The PSP reads one clip at a time.
 
 ## Import study history
 
@@ -50,4 +56,4 @@ The importer recalculates stability and difficulty from history with the weights
 
 ## Math
 
-On the first formula, `lib/formula.py` launches the bundled `lib/runtime/node`. A source checkout without the binary uses `node` from PATH. `lib/mathjax.cjs` converts TeX to SVG with MathJax's base, ams, and mhchem packages. resvg fits the result within 428 × 148 pixels. The importer stores a one-byte alpha mask per pixel as `math8` in `media` and reuses identical formulas across sides and cards. Each formula occupies its own line with the control byte `0x1E` followed by the media ID, width, and height as colon-separated integers. Images and GIFs still use `0x1F`.
+On the first formula, `lib/formula.py` launches the bundled `lib/runtime/node`. A source checkout without the binary uses `node` from PATH. `lib/mathjax.cjs` converts TeX to SVG using MathJax 4 with the base, ams, and mhchem packages. The STIX2 SVG font loads additional glyph ranges locally on demand. The ZIP maps MathJax's default font to STIX2 so it can omit New Computer Modern. Formulas start at 20 px/em and shrink to fit 428 × 148 pixels. Below 8 px/em the importer keeps the original text. The importer stores a one-byte alpha mask per pixel as `math8` in `media` and reuses identical formulas across sides and cards. Each formula occupies its own line with the control byte `0x1E` followed by the media ID, width, and height as colon-separated integers. Images and GIFs still use `0x1F`.

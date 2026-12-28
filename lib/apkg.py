@@ -144,14 +144,15 @@ def read_package(package, tmp, progress):
     media = root / "media"
     media.mkdir()
     with zipfile.ZipFile(package) as archive:
+        members = {entry.filename: entry.file_size for entry in archive.infolist()}
         member = next((n for n in ("collection.anki21b", "collection.anki21", "collection.anki2")
-                       if n in archive.namelist()), None)
+                       if n in members), None)
         if not member:
             raise ValueError("missing deck collection")
         modern = member == "collection.anki21b"
         path = root / "collection.sqlite"
         unpack(archive, member, path, modern)
-        if "media" in archive.namelist():
+        if members.get("media"):
             progress.start("Reading media index")
             index = root / "index"
             unpack(archive, "media", index, modern)
@@ -166,7 +167,10 @@ def read_package(package, tmp, progress):
                 if (not key.isdecimal() or not name or name in (".", "..")
                         or "/" in name or "\\" in name or "\x00" in name):
                     raise ValueError("invalid media entry")
-                unpack(archive, key, media / name, modern)
+                # Some indexes list files absent from the ZIP. Report them
+                # only when a card actually references the missing media.
+                if members.get(key):
+                    unpack(archive, key, media / name, modern)
                 progress.update(done)
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")

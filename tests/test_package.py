@@ -66,13 +66,14 @@ class PackageTests(unittest.TestCase):
             root = Path(tmp) / PREFIX
             for name in ("THIRD_PARTY_NOTICES.md", "lib/runtime/LICENSE", "lib/resvg-notices.txt",
                          "lib/runtime/Unicode-LICENSE", "lib/runtime/COPYRIGHT-library.html",
-                         "lib/node_modules/mathjax-full/LICENSE",
+                         "lib/node_modules/@mathjax/src/LICENSE", "lib/STIX-OFL.txt",
                          "lib/node_modules/mhchemparser/LICENSE.txt",
                          "lib/node_modules/@resvg/resvg-js/LICENSE"):
                 self.assertTrue(archive.read(PREFIX + name).strip())
             self.assertEqual([n for n in archive.namelist() if n.endswith(".node")],
                              [ADDON])
             self.assertFalse(any("/npm/" in n or "/.bin/" in n for n in archive.namelist()))
+            self.assertFalse(any("mathjax-newcm-font/" in n for n in archive.namelist()))
             node = archive.getinfo(PREFIX + "lib/runtime/node")
             mode = (node.external_attr >> 16) & 0o777
             self.assertTrue(mode & 0o100)
@@ -83,10 +84,15 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(version.strip(), f"majime-import v{VERSION}")
             # Python's zipfile discards permissions even when stored correctly.
             (Path(tmp) / node.filename).chmod(mode)
-            (root / "chem.tsv").write_text(r"Water" + "\t" + r"\(\ce{H2O}\)" + "\n")
+            (root / "chem.tsv").write_text(
+                r"Water" + "\t" + r"\(\ce{H2O}\)" + "\n"
+                r"\(x=\frac{-b\pm\sqrt{b^2-4ac}}{2a}\)" + "\t" + r"\(x<y+\text{ɝɫ}☒\)" + "\n",
+                encoding="utf-8")
+            (root / "input/vocab.txt").write_text("morning|朝\nevening|夕方|Time\n", encoding="utf-8")
             self.assertTrue((root / "output").is_dir())
-            for source, count, masks in (("input/words.csv", 2, 0), ("input/Science2026.tsv", 60, 21),
-                                         ("chem.tsv", 1, 1)):
+            for source, count, masks in (("input/words.csv", 2, 0), ("input/vocab.txt", 2, 0),
+                                         ("input/Science2026.tsv", 60, 21),
+                                         ("chem.tsv", 2, 3)):
                 db = root / "output" / (Path(source).stem + ".db")
                 result = subprocess.run(
                     [sys.executable, "-S", "majime-import", source], cwd=root,
@@ -101,6 +107,11 @@ class PackageTests(unittest.TestCase):
                     self.assertEqual(conn.execute("SELECT count(*) FROM cards").fetchone(), (count,))
                     self.assertEqual(conn.execute("SELECT count(*) FROM media WHERE kind='math8'").fetchone(),
                                      (masks,))
+                    if source == "chem.tsv":
+                        # STIX2 at 20 px/em, including a dynamically loaded glyph range.
+                        front, back = conn.execute("SELECT front,back FROM cards WHERE id=2").fetchone()
+                        self.assertRegex(front, r"^\x1e\d+:182:50$")
+                        self.assertTrue(back.startswith("\x1e"))
 
     def test_licenses(self):
         with ZipFile(f"build/majime-import-v{VERSION}.zip") as archive:
